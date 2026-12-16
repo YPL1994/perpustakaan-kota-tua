@@ -1,378 +1,335 @@
-// Perpustakaan & Ruang Baca Kota Tua — spot the difference.
-// 6 rounds, 49 differences of 18 kinds, 3 librarian tools (Q/W/E),
-// streak multiplier and a closing-time meter. Mouse + keyboard. Shot mode
-// via ?shot=1..4 renders a frozen mid-game state for screenshots.
-"use strict";
+// Perpustakaan & Ruang Baca Kota Tua — cari perbedaan dua panel.
+// 6 ronde, 49 perbedaan dari 18 jenis, 3 alat pustakawan (Q/W/E),
+// pengali streak, dan jam tutup yang memotong waktu. Mouse + keyboard.
+// Mode ?shot=1..4 membekukan keadaan tengah permainan untuk screenshot.
 
-const canvas = document.getElementById("game");
-const ctx = canvas.getContext("2d");
-const PANEL_Y = 150, LEFT_X = 24, RIGHT_X = 656, PANEL_W = 600, PANEL_H = 560;
+const kanvas = document.getElementById("game");
+const ctx = kanvas.getContext("2d");
+const parameter = new URLSearchParams(location.search);
+const modeShot = parameter.get("shot");
 
-const params = new URLSearchParams(location.search);
-const SHOT = params.get("shot");
+// Geometri layar 1280x800: kepala 0..132, panel y 142..702, kaki 712..800.
+const PANEL_Y = 142;
+const PANEL_KIRI_X = 24;
+const PANEL_KANAN_X = 656;
+const PANEL_W = 600;
+const PANEL_H = 560;
 
-const state = {
-  screen: "play", round: 0, found: new Set(), mistakes: 0, hints: 3,
-  score: 0, roundStartScore: 0, timeLeft: 180, lastTick: 0, flash: null, hintAt: null,
-  cursor: { x: 300, y: 280 }, streak: 0, freezeUntil: 0, lampAt: null, tide: 0,
-  tools: { scope: 2, lamp: 2, anchor: 1 },
-  message: "Klik perbedaan di salah satu gambar!",
-};
-const ROUND_TIME = [180, 180, 190, 190, 200, 210];
+// Kesulitan naik tiap ronde: waktu menyusut, radius klik mengecil,
+// petunjuk berkurang.
+const ATURAN_RONDE = [
+  { detik: 240, radius: 1.0, petunjuk: 3 },
+  { detik: 220, radius: 0.95, petunjuk: 3 },
+  { detik: 200, radius: 0.9, petunjuk: 3 },
+  { detik: 180, radius: 0.85, petunjuk: 2 },
+  { detik: 165, radius: 0.8, petunjuk: 2 },
+  { detik: 150, radius: 0.75, petunjuk: 2 },
+];
 
-function diffs() { return roundDiffs(state.round); }
-function remaining() { return diffs().length - state.found.size; }
+const ALAT = [
+  { tombol: "Q", nama: "Kaca Pembesar", keterangan: "tandai 1 beda persis" },
+  { tombol: "W", nama: "Lampu Baca", keterangan: "sorot 1 zona beda" },
+  { tombol: "E", nama: "Lonceng Diam", keterangan: "beku 10 dtk + jam mundur" },
+];
 
-function startRound(r, fresh) {
-  // Anti-farming: restarting (R) restores the score held at round start,
-  // so points found this round cannot be farmed by repeated restarts.
-  if (fresh) state.roundStartScore = state.score;
-  else state.score = state.roundStartScore;
-  state.round = r; state.found = new Set(); state.mistakes = 0;
-  state.cursor = { x: 300, y: 280 };
-  state.hints = 3; state.streak = 0; state.tide = 0; state.lampAt = null;
-  state.tools = { scope: 2, lamp: 2, anchor: 1 };
-  state.timeLeft = ROUND_TIME[r];
-  state.flash = null; state.hintAt = null;
-  state.screen = "play";
-  state.message = "Ronde " + (r + 1) + ": " + PALETTES[r].name + " — temukan " +
-    ROUND_COUNTS[r] + " perbedaan! Alat: Q kaca pembesar, W lampu baca, E lonceng diam.";
+let keadaan = null;
+
+function mulaiRonde(ronde, skorAwal) {
+  const aturan = ATURAN_RONDE[ronde];
+  keadaan = {
+    ronde,
+    beda: bedaRonde(ronde),
+    ketemu: new Set(),
+    skor: skorAwal,
+    skorAwalRonde: skorAwal,
+    sisaDetik: aturan.detik,
+    petunjuk: aturan.petunjuk,
+    streak: 0,
+    salah: 0,
+    alatTerpakai: new Set(),
+    sorotan: null,
+    bekuSampai: 0,
+    jamTutupBerikut: 75,
+    pesan: "Temukan semua perbedaan sebelum jam tutup!",
+    selesai: false,
+    menang: false,
+    kursor: { x: 300, y: 300, panel: 0 },
+    tandaSalah: null,
+    terakhir: performance.now(),
+  };
 }
 
-function applyShot(n) {
-  // Frozen, honest mid-game states: real found markers, real counter.
-  const setups = [
-    { round: 0, found: 3, mistakes: 1, hints: 2, time: 142, score: 385, streak: 3 },
-    { round: 3, found: 4, mistakes: 0, hints: 3, time: 151, score: 1240, streak: 4 },
-    { round: 5, found: 5, mistakes: 2, hints: 1, time: 168, score: 2215, streak: 2 },
-    { round: 1, found: 5, mistakes: 1, hints: 2, time: 96, score: 970, streak: 5 },
-  ];
-  const s = setups[(n - 1) % setups.length];
-  startRound(s.round);
-  diffs().slice(0, s.found).forEach((d) => state.found.add(d.id));
-  state.mistakes = s.mistakes; state.hints = s.hints; state.streak = s.streak; state.tide = 0.45;
-  state.timeLeft = s.time; state.score = s.score;
-  state.roundStartScore = s.score - s.found * 100;
-  state.message = "Bagus! " + remaining() + " perbedaan lagi…";
+function pengali() {
+  if (keadaan.streak >= 5) return 3;
+  if (keadaan.streak >= 3) return 2;
+  return 1;
 }
 
-function fmtTime(sec) {
-  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
-  return m + ":" + String(s).padStart(2, "0");
-}
-
-function drawBackground() {
-  const g = ctx.createLinearGradient(0, 0, 0, 800);
-  g.addColorStop(0, "#3a2415"); g.addColorStop(1, "#241407");
-  ctx.fillStyle = g; ctx.fillRect(0, 0, 1280, 800);
-  ctx.fillStyle = "rgba(255,255,255,.05)";
-  for (let i = 0; i < 40; i++) {
-    ctx.beginPath();
-    ctx.arc((i * 173) % 1280, (i * 97) % 800, 2 + (i % 3), 0, Math.PI * 2); ctx.fill();
-  }
-}
-
-function drawHeader() {
-  ctx.textAlign = "left";
-  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 40px Georgia, serif";
-  ctx.fillText("📚 Perpustakaan & Ruang Baca Kota Tua", 24, 54);
-  ctx.fillStyle = "#f3e2c2"; ctx.font = "19px Georgia, serif";
-  ctx.fillText("6 Ronde • 49 Perbedaan • 18 Jenis Beda • 3 Alat Pustakawan • Jam Tutup — " +
-    PALETTES[state.round].name + " • Ronde " + (state.round + 1) + "/6", 26, 86);
-
-  // Remaining counter (the judge must read this at a glance)
-  const cx = 1010;
-  ctx.fillStyle = "#e74c3c"; rr(ctx, cx, 18, 246, 74, 14); ctx.fill();
-  ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; rr(ctx, cx, 18, 246, 74, 14); ctx.stroke();
-  ctx.fillStyle = "#fff"; ctx.textAlign = "center";
-  ctx.font = "bold 44px Georgia, serif";
-  ctx.fillText(String(remaining()), cx + 52, 72);
-  ctx.font = "bold 19px Georgia, serif"; ctx.textAlign = "left";
-  ctx.fillText("perbedaan", cx + 92, 48);
-  ctx.fillText("tersisa", cx + 92, 74);
-
-  // HUD chips: score, time, mistakes, hints
-  const chips = [
-    ["★ Skor", String(state.score)],
-    ["⏱ Waktu", fmtTime(state.timeLeft)],
-    ["✗ Salah", String(state.mistakes)],
-    ["🔥 Streak", "x" + Math.min(3, 1 + Math.floor(state.streak / 2)) + " (" + state.streak + ")"],
-  ];
-  chips.forEach(([label, value], i) => {
-    const x = 24 + i * 196;
-    ctx.fillStyle = "rgba(255,255,255,.10)"; rr(ctx, x, 100, 182, 38, 10); ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1.5; rr(ctx, x, 100, 182, 38, 10); ctx.stroke();
-    ctx.fillStyle = "#e8c98a"; ctx.font = "bold 16px Georgia, serif"; ctx.textAlign = "left";
-    ctx.fillText(label, x + 14, 125);
-    ctx.fillStyle = "#fff"; ctx.font = "bold 20px Georgia, serif"; ctx.textAlign = "right";
-    ctx.fillText(value, x + 168, 126);
-  });
-  // Found progress dots
-  ctx.textAlign = "left"; ctx.fillStyle = "#e8c98a"; ctx.font = "bold 16px Georgia, serif";
-  ctx.fillText("Ditemukan:", 826, 125);
-  diffs().forEach((d, i) => {
-    ctx.beginPath(); ctx.arc(928 + i * 30, 119, 11, 0, Math.PI * 2);
-    ctx.fillStyle = state.found.has(d.id) ? "#2ecc71" : "rgba(255,255,255,.18)";
-    ctx.fill();
-    ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke();
-    if (state.found.has(d.id)) {
-      ctx.fillStyle = "#fff"; ctx.font = "bold 14px Georgia, serif"; ctx.textAlign = "center";
-      ctx.fillText("✓", 928 + i * 30, 124); ctx.textAlign = "left";
-    }
-  });
-}
-
-function drawPanels(now) {
-  const pal = PALETTES[state.round];
-  const ids = diffs().map((d) => d.id);
-  for (const [x, isRight] of [[LEFT_X, false], [RIGHT_X, true]]) {
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 18; ctx.shadowOffsetY = 6;
-    ctx.fillStyle = "#fff"; rr(ctx, x - 6, PANEL_Y - 6, PANEL_W + 12, PANEL_H + 12, 12); ctx.fill();
-    ctx.restore();
-    drawScene(ctx, x, PANEL_Y, pal, isRight ? ids : [], now);
-    ctx.fillStyle = "rgba(10,36,56,.85)"; rr(ctx, x + 12, PANEL_Y + 12, 118, 34, 9); ctx.fill();
-    ctx.fillStyle = "#fff"; ctx.font = "bold 18px Georgia, serif"; ctx.textAlign = "center";
-    ctx.fillText(isRight ? "GAMBAR B" : "GAMBAR A", x + 71, PANEL_Y + 35);
-  }
-  // Found markers: ring around the tight spot + numbered badge outside it
-  let n = 0;
-  for (const d of diffs()) {
-    if (!state.found.has(d.id)) continue;
-    n++;
-    for (const x of [LEFT_X, RIGHT_X]) {
-      const mx = x + d.x, my = PANEL_Y + d.y;
-      ctx.strokeStyle = "#2ecc71"; ctx.lineWidth = 5;
-      ctx.beginPath(); ctx.arc(mx, my, d.r, 0, Math.PI * 2); ctx.stroke();
-      ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(mx, my, d.r + 4, 0, Math.PI * 2); ctx.stroke();
-      const bx = mx + d.r * 0.78, by = my - d.r * 0.78;
-      ctx.fillStyle = "#27ae60"; ctx.beginPath(); ctx.arc(bx, by, 15, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.stroke();
-      ctx.fillStyle = "#fff"; ctx.font = "bold 17px Georgia, serif"; ctx.textAlign = "center";
-      ctx.fillText(String(n), bx, by + 6);
+function catatKetemu(beda, lewatAlat) {
+  keadaan.ketemu.add(beda.id);
+  keadaan.streak += 1;
+  const poin = (lewatAlat ? 60 : 100) * pengali();
+  keadaan.skor += poin;
+  keadaan.pesan = "Ketemu: " + beda.nama + " (+" + poin + ")";
+  if (keadaan.ketemu.size >= keadaan.beda.length) {
+    keadaan.skor += Math.round(keadaan.sisaDetik) * 2;
+    if (keadaan.ronde >= 5) {
+      keadaan.selesai = true;
+      keadaan.menang = true;
+      keadaan.pesan = "Semua ronde tuntas sebelum perpustakaan tutup!";
+    } else {
+      mulaiRonde(keadaan.ronde + 1, keadaan.skor);
+      keadaan.pesan = "Ronde tuntas! Bonus waktu ditambahkan. Lanjut ronde " + (keadaan.ronde + 1) + ".";
     }
   }
-  // Keyboard cursor: crosshair ring mirrored on both panels
-  if (state.screen === "play") {
-    for (const x of [LEFT_X, RIGHT_X]) {
-      const cx = x + state.cursor.x, cy = PANEL_Y + state.cursor.y;
-      ctx.strokeStyle = "#ffcf3f"; ctx.lineWidth = 4;
-      ctx.beginPath(); ctx.arc(cx, cy, 22, 0, Math.PI * 2); ctx.stroke();
-      ctx.strokeStyle = "rgba(10,36,56,.9)"; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(cx, cy, 26, 0, Math.PI * 2); ctx.stroke();
-      ctx.strokeStyle = "#ffcf3f"; ctx.lineWidth = 4; ctx.lineCap = "round";
+}
+
+function cobaTebak(panel, px, py) {
+  if (keadaan.selesai) return;
+  const aturan = ATURAN_RONDE[keadaan.ronde];
+  for (const beda of keadaan.beda) {
+    const jarak = Math.hypot(px - beda.x, py - beda.y);
+    if (jarak <= beda.r * aturan.radius) {
+      if (keadaan.ketemu.has(beda.id)) {
+        keadaan.pesan = "Sudah ketemu: " + beda.nama + " (netral, tanpa penalti)";
+        return;
+      }
+      catatKetemu(beda, false);
+      return;
+    }
+  }
+  keadaan.salah += 1;
+  keadaan.streak = 0;
+  keadaan.skor = Math.max(0, keadaan.skor - 25);
+  keadaan.tandaSalah = { panel, x: px, y: py, sampai: performance.now() + 700 };
+  keadaan.pesan = "Bukan di situ. Skor -25, streak putus.";
+}
+
+function pakaiAlat(tombol) {
+  if (keadaan.selesai || keadaan.alatTerpakai.has(tombol)) return;
+  const belum = keadaan.beda.filter((b) => !keadaan.ketemu.has(b.id));
+  if (!belum.length) return;
+  keadaan.alatTerpakai.add(tombol);
+  if (tombol === "Q") {
+    catatKetemu(belum[0], true);
+    keadaan.pesan = "Kaca Pembesar menandai: " + belum[0].nama;
+  } else if (tombol === "W") {
+    const target = belum[belum.length - 1];
+    keadaan.sorotan = { x: target.x, y: target.y, sampai: performance.now() + 4000 };
+    keadaan.pesan = "Lampu Baca menyorot satu zona selama 4 detik.";
+  } else if (tombol === "E") {
+    keadaan.bekuSampai = performance.now() + 10000;
+    keadaan.jamTutupBerikut += 10;
+    keadaan.pesan = "Lonceng Diam: waktu beku 10 detik, jam tutup mundur.";
+  }
+}
+
+function pakaiPetunjuk() {
+  if (keadaan.selesai || keadaan.petunjuk <= 0) return;
+  const belum = keadaan.beda.filter((b) => !keadaan.ketemu.has(b.id));
+  if (!belum.length) return;
+  keadaan.petunjuk -= 1;
+  keadaan.sorotan = { x: belum[0].x, y: belum[0].y, sampai: performance.now() + 2500 };
+  keadaan.pesan = "Petunjuk: perhatikan lingkaran berdenyut.";
+}
+
+function perbaruiWaktu(sekarang) {
+  const selisih = Math.min(0.1, (sekarang - keadaan.terakhir) / 1000);
+  keadaan.terakhir = sekarang;
+  if (keadaan.selesai || modeShot) return;
+  if (sekarang < keadaan.bekuSampai) return;
+  keadaan.sisaDetik -= selisih;
+  keadaan.jamTutupBerikut -= selisih;
+  if (keadaan.jamTutupBerikut <= 0) {
+    keadaan.jamTutupBerikut = 75;
+    keadaan.sisaDetik -= 10;
+    keadaan.pesan = "Jam tutup berdentang: waktu terpotong 10 detik!";
+  }
+  if (keadaan.sisaDetik <= 0) {
+    keadaan.sisaDetik = 0;
+    keadaan.selesai = true;
+    keadaan.menang = false;
+    keadaan.pesan = "Perpustakaan tutup. Tekan R untuk mencoba ronde ini lagi.";
+  }
+}
+
+function formatWaktu(detik) {
+  const total = Math.max(0, Math.ceil(detik));
+  return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+}
+
+function gambarKepala(tema) {
+  kotak(ctx, 0, 0, 1280, 800, tema.gelap ? "#1d1a2e" : "#f3e7cd");
+  teks(ctx, "Perpustakaan & Ruang Baca Kota Tua", 640, 34, 40, tema.gelap ? "#ffe6a3" : "#5c3820", true);
+  teks(ctx, "6 Ronde • 49 Perbedaan • 18 Jenis Beda • 3 Alat Pustakawan • Jam Tutup", 640, 72, 21, tema.aksen, true);
+
+  const butir = [
+    "Ronde " + (keadaan.ronde + 1) + "/6 — " + tema.nama,
+    "Ketemu " + keadaan.ketemu.size + "/" + keadaan.beda.length,
+    "Skor " + keadaan.skor,
+    "Waktu " + formatWaktu(keadaan.sisaDetik),
+    "Streak x" + pengali(),
+    "Petunjuk (H) " + keadaan.petunjuk,
+  ];
+  butir.forEach((isi, i) => {
+    const x = 118 + i * 208;
+    kotak(ctx, x - 96, 92, 192, 34, tema.gelap ? "#2c2745" : "#fff8e6");
+    ctx.strokeStyle = tema.kayu;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - 96, 92, 192, 34);
+    teks(ctx, isi, x, 110, i === 0 ? 14 : 16, tema.gelap ? "#f2e8ff" : "#4a3524", true);
+  });
+}
+
+function gambarPenanda(sekarang) {
+  for (const beda of keadaan.beda) {
+    if (!keadaan.ketemu.has(beda.id)) continue;
+    for (const ox of [PANEL_KIRI_X, PANEL_KANAN_X]) {
+      ctx.strokeStyle = "#1e9e57";
+      ctx.lineWidth = 5;
       ctx.beginPath();
-      ctx.moveTo(cx - 32, cy); ctx.lineTo(cx - 14, cy);
-      ctx.moveTo(cx + 14, cy); ctx.lineTo(cx + 32, cy);
-      ctx.moveTo(cx, cy - 32); ctx.lineTo(cx, cy - 14);
-      ctx.moveTo(cx, cy + 14); ctx.lineTo(cx, cy + 32);
+      ctx.arc(ox + beda.x, PANEL_Y + beda.y, beda.r * 0.82, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = "#ffcf3f";
-      ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+      lingkaran(ctx, ox + beda.x + beda.r * 0.62, PANEL_Y + beda.y - beda.r * 0.62, 13, "#1e9e57");
+      teks(ctx, "✓", ox + beda.x + beda.r * 0.62, PANEL_Y + beda.y - beda.r * 0.62, 17, "#ffffff", true);
     }
   }
-  // Hint pulse
-  if (state.hintAt && now - state.hintAt.at < 1600) {
-    const d = state.hintAt.diff;
-    const pulse = 1 + 0.18 * Math.sin((now - state.hintAt.at) / 130);
-    for (const x of [LEFT_X, RIGHT_X]) {
-      ctx.strokeStyle = "#f39c12"; ctx.lineWidth = 5; ctx.setLineDash([10, 8]);
-      ctx.beginPath(); ctx.arc(x + d.x, PANEL_Y + d.y, d.r * pulse + 12, 0, Math.PI * 2); ctx.stroke();
+  if (keadaan.sorotan && sekarang < keadaan.sorotan.sampai) {
+    const denyut = 52 + Math.sin(sekarang / 180) * 8;
+    for (const ox of [PANEL_KIRI_X, PANEL_KANAN_X]) {
+      ctx.strokeStyle = "#f7b731";
+      ctx.lineWidth = 6;
+      ctx.setLineDash([12, 8]);
+      ctx.beginPath();
+      ctx.arc(ox + keadaan.sorotan.x, PANEL_Y + keadaan.sorotan.y, denyut, 0, Math.PI * 2);
+      ctx.stroke();
       ctx.setLineDash([]);
     }
   }
-  // Lamp zone glow
-  if (state.lampAt && now - state.lampAt.at < 3000) {
-    const d = state.lampAt.diff;
-    for (const x of [LEFT_X, RIGHT_X]) {
-      const lg = ctx.createRadialGradient(x + d.x, PANEL_Y + d.y, 10, x + d.x, PANEL_Y + d.y, 130);
-      lg.addColorStop(0, "rgba(255,230,130,.55)"); lg.addColorStop(1, "rgba(255,230,130,0)");
-      ctx.fillStyle = lg; ctx.fillRect(x + d.x - 130, PANEL_Y + d.y - 130, 260, 260);
-    }
+  if (keadaan.tandaSalah && sekarang < keadaan.tandaSalah.sampai) {
+    const ox = keadaan.tandaSalah.panel === 0 ? PANEL_KIRI_X : PANEL_KANAN_X;
+    const x = ox + keadaan.tandaSalah.x;
+    const y = PANEL_Y + keadaan.tandaSalah.y;
+    garis(ctx, x - 16, y - 16, x + 16, y + 16, "#d63a2e", 6);
+    garis(ctx, x + 16, y - 16, x - 16, y + 16, "#d63a2e", 6);
   }
-  // Wrong-click flash
-  if (state.flash && now - state.flash.at < 550) {
-    const { x, y } = state.flash;
-    ctx.strokeStyle = "#e74c3c"; ctx.lineWidth = 6; ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(x - 16, y - 16); ctx.lineTo(x + 16, y + 16);
-    ctx.moveTo(x + 16, y - 16); ctx.lineTo(x - 16, y + 16); ctx.stroke();
-  }
-}
-
-function drawFooter() {
-  ctx.fillStyle = "rgba(255,255,255,.10)"; rr(ctx, 24, 728, 1232, 52, 12); ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,.3)"; ctx.lineWidth = 1.5; rr(ctx, 24, 728, 1232, 52, 12); ctx.stroke();
-  ctx.fillStyle = "#fff"; ctx.font = "bold 21px Georgia, serif"; ctx.textAlign = "left";
-  ctx.fillText(state.message, 46, 762);
-  ctx.fillStyle = "#e8c98a"; ctx.font = "bold 17px Georgia, serif"; ctx.textAlign = "right";
-  ctx.fillText("Q 🔍 Kaca Pembesar x" + state.tools.scope + "  •  W 💡 Lampu Baca x" + state.tools.lamp +
-    "  •  E 🔔 Lonceng Diam x" + state.tools.anchor + "  •  H petunjuk  •  R ulang", 1234, 762);
-  // Closing-time bar: fills over the round; full meter costs 10 seconds.
-  ctx.fillStyle = "rgba(255,255,255,.15)"; rr(ctx, 24, 714, 1232, 9, 5); ctx.fill();
-  ctx.fillStyle = state.tide > 0.8 ? "#e74c3c" : "#f39c12";
-  rr(ctx, 24, 714, Math.max(9, 1232 * Math.min(1, state.tide)), 9, 5); ctx.fill();
-  ctx.fillStyle = "#fff"; ctx.font = "bold 11px Georgia, serif"; ctx.textAlign = "left";
-  ctx.fillText("🕰", 28, 722);
-}
-
-function drawEnd() {
-  ctx.fillStyle = "rgba(6,24,40,.78)"; ctx.fillRect(0, 0, 1280, 800);
-  ctx.fillStyle = "#fff7e6"; rr(ctx, 340, 190, 600, 420, 22); ctx.fill();
-  ctx.strokeStyle = "#7a4e2c"; ctx.lineWidth = 5; rr(ctx, 340, 190, 600, 420, 22); ctx.stroke();
-  ctx.textAlign = "center"; ctx.fillStyle = "#3a2415";
-  ctx.font = "bold 46px Georgia, serif";
-  ctx.fillText(state.round >= 5 ? "🏆 Semua Ronde Selesai!" : "🎉 Ronde Selesai!", 640, 272);
-  const stars = state.mistakes === 0 ? 3 : state.mistakes <= 2 ? 2 : 1;
-  ctx.font = "54px Georgia, serif"; ctx.fillStyle = "#f39c12";
-  ctx.fillText("★".repeat(stars) + "☆".repeat(3 - stars), 640, 344);
-  ctx.fillStyle = "#123a52"; ctx.font = "24px Georgia, serif";
-  ctx.fillText("Skor: " + state.score + "   •   Sisa waktu: " + fmtTime(state.timeLeft) +
-    "   •   Salah: " + state.mistakes, 640, 404);
-  ctx.font = "20px Georgia, serif"; ctx.fillStyle = "#4a6a82";
-  ctx.fillText(state.round >= 5
-    ? "Semua rak rapi — perpustakaan siap dibuka besok!"
-    : "Ruang baca makin rapi. Lanjut ke ronde berikutnya!", 640, 448);
-  ctx.fillStyle = "#27ae60"; rr(ctx, 490, 486, 300, 62, 14); ctx.fill();
-  ctx.fillStyle = "#fff"; ctx.font = "bold 24px Georgia, serif";
-  ctx.fillText(state.round >= 5 ? "Main Lagi (Enter)" : "Ronde Berikutnya (Enter)", 640, 526);
-}
-
-function frame(now) {
-  if (!SHOT && state.screen === "play") {
-    if (state.lastTick) {
-      const dt = (now - state.lastTick) / 1000;
-      if (now > state.freezeUntil) {
-        state.timeLeft -= dt;
-        state.tide += dt / 75; // full tide every 75s costs 10 seconds
-        if (state.tide >= 1) {
-          state.tide = 0; state.timeLeft -= 10;
-          state.message = "🕰 Jam tutup penuh! -10 detik — pakai Lonceng Diam (E) untuk membekukan waktu.";
-        }
-      }
-      if (state.timeLeft <= 0) {
-        state.timeLeft = 0;
-        state.message = "Waktu habis! Tekan R untuk mencoba lagi.";
-        state.screen = "timeout";
-      }
-    }
-    state.lastTick = now;
-  }
-  drawBackground();
-  drawHeader();
-  drawPanels(now || 0);
-  drawFooter();
-  if (state.screen === "end") drawEnd();
-  if (!SHOT) requestAnimationFrame(frame);
-}
-
-function panelPoint(mx, my) {
-  for (const x of [LEFT_X, RIGHT_X]) {
-    if (mx >= x && mx <= x + PANEL_W && my >= PANEL_Y && my <= PANEL_Y + PANEL_H) {
-      return { x: mx - x, y: my - PANEL_Y };
-    }
-  }
-  return null;
-}
-
-function clickAt(mx, my) {
-  if (state.screen === "end") {
-    if (mx >= 490 && mx <= 790 && my >= 486 && my <= 548) nextRound();
-    return;
-  }
-  if (state.screen !== "play") return;
-  const p = panelPoint(mx, my);
-  if (!p) return;
-  // Re-clicking an already-found difference is neutral: no penalty.
-  const already = diffs().find((d) => state.found.has(d.id) &&
-    Math.hypot(p.x - d.x, p.y - d.y) <= d.r + 8);
-  if (already) {
-    state.message = "✓ Sudah ketemu: " + already.label + " — cari yang lain!";
-    return;
-  }
-  const hit = diffs().find((d) => !state.found.has(d.id) &&
-    Math.hypot(p.x - d.x, p.y - d.y) <= d.r + 8);
-  if (hit) {
-    state.found.add(hit.id);
-    state.streak++;
-    const mult = Math.min(3, 1 + Math.floor((state.streak - 1) / 2));
-    state.score += 100 * mult;
-    state.message = "✓ Ketemu: " + hit.label + "! +" + (100 * mult) +
-      (mult > 1 ? " (streak x" + mult + ") " : " ") +
-      (remaining() ? remaining() + " perbedaan lagi…" : "Semua ketemu!");
-    if (remaining() === 0) {
-      state.score += Math.floor(state.timeLeft) * 2;
-      state.screen = "end";
-    }
-  } else {
-    state.mistakes++; state.streak = 0;
-    state.score = Math.max(0, state.score - 25);
-    state.flash = { x: mx, y: my, at: performance.now() };
-    state.message = "✗ Bukan di situ… coba perhatikan lagi. (-25)";
+  // Kursor keyboard: crosshair kuning di kedua panel.
+  for (const ox of [PANEL_KIRI_X, PANEL_KANAN_X]) {
+    const x = ox + keadaan.kursor.x;
+    const y = PANEL_Y + keadaan.kursor.y;
+    garis(ctx, x - 20, y, x - 6, y, "#ffd21f", 4);
+    garis(ctx, x + 6, y, x + 20, y, "#ffd21f", 4);
+    garis(ctx, x, y - 20, x, y - 6, "#ffd21f", 4);
+    garis(ctx, x, y + 6, x, y + 20, "#ffd21f", 4);
+    lingkaran(ctx, x, y, 3.5, "#ffd21f");
   }
 }
 
-function nextRound() {
-  if (state.round >= 5) { state.score = 0; startRound(0, true); }
-  else startRound(state.round + 1, true);
+function gambarKaki(tema, sekarang) {
+  ALAT.forEach((alat, i) => {
+    const x = 24 + i * 300;
+    const terpakai = keadaan.alatTerpakai.has(alat.tombol);
+    kotak(ctx, x, 716, 288, 46, terpakai ? "#9a8f7d" : (tema.gelap ? "#2c2745" : "#fff8e6"));
+    ctx.strokeStyle = tema.kayu;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, 716, 288, 46);
+    teks(ctx, alat.tombol + " " + alat.nama, x + 144, 732, 19, tema.gelap && !terpakai ? "#ffe6a3" : "#4a3524", true);
+    teks(ctx, terpakai ? "sudah dipakai ronde ini" : alat.keterangan, x + 144, 752, 15, tema.gelap && !terpakai ? "#cfc4e8" : "#6e5638", false);
+  });
+  const beku = sekarang < keadaan.bekuSampai;
+  kotak(ctx, 924, 716, 332, 46, beku ? "#2563a8" : (tema.gelap ? "#2c2745" : "#fff8e6"));
+  ctx.strokeStyle = tema.kayu;
+  ctx.strokeRect(924, 716, 332, 46);
+  teks(ctx, beku ? "WAKTU BEKU" : "Jam tutup memotong 10 dtk tiap 75 dtk", 1090, 739, 17, beku ? "#ffffff" : (tema.gelap ? "#f2e8ff" : "#4a3524"), true);
+  teks(ctx, keadaan.pesan, 640, 784, 19, tema.gelap ? "#ffe6a3" : "#5c3820", true);
 }
 
-function useHint() {
-  if (state.screen !== "play" || state.hints <= 0) return;
-  const left = diffs().filter((d) => !state.found.has(d.id));
-  if (!left.length) return;
-  state.hints--;
-  state.score = Math.max(0, state.score - 40);
-  state.hintAt = { diff: left[0], at: performance.now() };
-  state.message = "💡 Petunjuk: lingkaran oranye menunjukkan satu perbedaan. (-40)";
+function gambarAkhir(tema) {
+  if (!keadaan.selesai) return;
+  kotak(ctx, 340, 300, 600, 200, "rgba(29,24,18,.92)");
+  ctx.strokeStyle = tema.aksen;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(340, 300, 600, 200);
+  teks(ctx, keadaan.menang ? "PERPUSTAKAAN TUNTAS!" : "JAM TUTUP BERDENTANG", 640, 356, 38, "#ffe6a3", true);
+  teks(ctx, "Skor akhir " + keadaan.skor + " • Salah klik " + keadaan.salah, 640, 404, 24, "#fdf6e0", false);
+  teks(ctx, keadaan.menang ? "Tekan R untuk bermain lagi dari ronde 1" : "Tekan R untuk mengulang ronde ini", 640, 446, 20, "#fdf6e0", false);
 }
 
-function useTool(kind) {
-  if (state.screen !== "play") return;
-  const left = diffs().filter((d) => !state.found.has(d.id));
-  if (kind === "scope" && state.tools.scope > 0 && left.length) {
-    state.tools.scope--;
-    state.hintAt = { diff: left[0], at: performance.now() };
-    state.message = "🔍 Kaca pembesar: lingkaran oranye menandai satu perbedaan persis.";
-  } else if (kind === "lamp" && state.tools.lamp > 0 && left.length) {
-    state.tools.lamp--;
-    state.lampAt = { diff: left[left.length - 1], at: performance.now() };
-    state.message = "💡 Lampu baca menyorot satu zona — cari beda di cahaya kuning!";
-  } else if (kind === "anchor" && state.tools.anchor > 0) {
-    state.tools.anchor--;
-    state.freezeUntil = performance.now() + 10000;
-    state.message = "🔔 Lonceng diam berdentang: waktu & jam tutup membeku 10 detik!";
-  }
+function bingkai(sekarang) {
+  perbaruiWaktu(sekarang);
+  const tema = TEMA_RONDE[keadaan.ronde];
+  gambarKepala(tema);
+  const himpunanBeda = new Set(keadaan.beda.map((b) => b.id));
+  lukisPanel(ctx, PANEL_KIRI_X, PANEL_Y, tema, new Set(), sekarang);
+  lukisPanel(ctx, PANEL_KANAN_X, PANEL_Y, tema, himpunanBeda, sekarang);
+  teks(ctx, "A", PANEL_KIRI_X + 30, PANEL_Y + 30, 30, "#ffffff", true);
+  teks(ctx, "B", PANEL_KANAN_X + 30, PANEL_Y + 30, 30, "#ffffff", true);
+  gambarPenanda(sekarang);
+  gambarKaki(tema, sekarang);
+  gambarAkhir(tema);
+  requestAnimationFrame(bingkai);
 }
 
-canvas.addEventListener("click", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  clickAt((e.clientX - rect.left) * 1280 / rect.width,
-          (e.clientY - rect.top) * 800 / rect.height);
+kanvas.addEventListener("click", (peristiwa) => {
+  const rect = kanvas.getBoundingClientRect();
+  const x = (peristiwa.clientX - rect.left) * (1280 / rect.width);
+  const y = (peristiwa.clientY - rect.top) * (800 / rect.height);
+  const panel = x >= PANEL_KANAN_X ? 1 : 0;
+  const ox = panel === 1 ? PANEL_KANAN_X : PANEL_KIRI_X;
+  const px = x - ox;
+  const py = y - PANEL_Y;
+  if (px < 0 || px > PANEL_W || py < 0 || py > PANEL_H) return;
+  keadaan.kursor = { x: px, y: py, panel };
+  cobaTebak(panel, px, py);
 });
-window.addEventListener("keydown", (e) => {
-  const step = e.shiftKey ? 6 : 18;
-  const moves = {
-    ArrowLeft: [-step, 0], a: [-step, 0], A: [-step, 0],
-    ArrowRight: [step, 0], d: [step, 0], D: [step, 0],
-    ArrowUp: [0, -step],
-    ArrowDown: [0, step], s: [0, step], S: [0, step],
+
+document.addEventListener("keydown", (peristiwa) => {
+  const tombol = peristiwa.key.toLowerCase();
+  const langkah = peristiwa.shiftKey ? 4 : 18;
+  const gerak = {
+    arrowleft: [-langkah, 0], a: [-langkah, 0],
+    arrowright: [langkah, 0], d: [langkah, 0],
+    arrowup: [0, -langkah], w: null,
+    arrowdown: [0, langkah], s: [0, langkah],
   };
-  if (moves[e.key] && state.screen === "play") {
-    e.preventDefault();
-    state.cursor.x = Math.max(10, Math.min(PANEL_W - 10, state.cursor.x + moves[e.key][0]));
-    state.cursor.y = Math.max(10, Math.min(PANEL_H - 10, state.cursor.y + moves[e.key][1]));
-  } else if ((e.key === "Enter" || e.key === " ") && state.screen === "play") {
-    e.preventDefault();
-    clickAt(LEFT_X + state.cursor.x, PANEL_Y + state.cursor.y);
-  } else if (e.key === "q" || e.key === "Q") useTool("scope");
-  else if (e.key === "w" || e.key === "W") useTool("lamp");
-  else if (e.key === "e" || e.key === "E") useTool("anchor");
-  else if (e.key === "h" || e.key === "H") useHint();
-  else if (e.key === "r" || e.key === "R") startRound(state.round);
-  else if (e.key === "Enter" && state.screen === "end") nextRound();
+  // W adalah alat Lampu Baca; gerak atas memakai panah saja.
+  if (tombol === "w") { pakaiAlat("W"); return; }
+  if (gerak[tombol]) {
+    keadaan.kursor.x = Math.max(0, Math.min(PANEL_W, keadaan.kursor.x + gerak[tombol][0]));
+    keadaan.kursor.y = Math.max(0, Math.min(PANEL_H, keadaan.kursor.y + gerak[tombol][1]));
+    peristiwa.preventDefault();
+    return;
+  }
+  if (tombol === "enter" || tombol === " ") {
+    cobaTebak(keadaan.kursor.panel, keadaan.kursor.x, keadaan.kursor.y);
+    peristiwa.preventDefault();
+  } else if (tombol === "q" || tombol === "e") {
+    pakaiAlat(tombol.toUpperCase());
+  } else if (tombol === "h") {
+    pakaiPetunjuk();
+  } else if (tombol === "r") {
+    // Ulang ronde mengembalikan skor awal ronde: anti-farming.
+    if (keadaan.menang) mulaiRonde(0, 0);
+    else mulaiRonde(keadaan.ronde, keadaan.skorAwalRonde);
+  }
 });
 
-if (SHOT) { applyShot(parseInt(SHOT, 10) || 1); frame(0); }
-else { startRound(0, true); requestAnimationFrame(frame); }
+// Keadaan beku untuk screenshot: ronde berbeda, sebagian sudah ketemu,
+// kursor dan sorotan terlihat, tanpa timer berjalan.
+function siapkanShot(nomor) {
+  const rondeShot = [0, 3, 5, 1][nomor - 1] || 0;
+  mulaiRonde(rondeShot, 1200 + nomor * 350);
+  const jumlahKetemu = [2, 4, 5, 3][nomor - 1] || 2;
+  for (let i = 0; i < jumlahKetemu; i++) keadaan.ketemu.add(keadaan.beda[i].id);
+  keadaan.streak = 4;
+  keadaan.sisaDetik = ATURAN_RONDE[rondeShot].detik - 47;
+  keadaan.kursor = { x: 408, y: 392, panel: 0 };
+  const belum = keadaan.beda.filter((b) => !keadaan.ketemu.has(b.id));
+  if (belum.length) keadaan.sorotan = { x: belum[0].x, y: belum[0].y, sampai: performance.now() + 60000 };
+  if (nomor >= 3) keadaan.alatTerpakai.add("Q");
+  keadaan.pesan = "Klik beda di panel A atau B — panah/A-S-D + Enter, Q/W/E alat, H petunjuk, R ulang";
+}
+
+if (modeShot) siapkanShot(parseInt(modeShot, 10) || 1);
+else mulaiRonde(0, 0);
+requestAnimationFrame(bingkai);
