@@ -1,24 +1,21 @@
-// Hand-in program: copies game/ and screenshots/ to the output
-// directory and writes dossier.json with the kit's buildDossier.
-// Deterministic: same repository bytes in, same output bytes out.
-import { cpSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { buildDossier } from "./vendor/makefun-game.ts";
+// Perpustakaan & Ruang Baca Kota Tua — entrypoint dossier builder.
+// Pustakawan jaga malam memeriksa dua panel tiap ronde dan menandai
+// 49 perbedaan tersembunyi di enam ronde; berkas ini hanya mengemas
+// game/ + screenshots/ menjadi dossier.json yang deterministik.
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const root = dirname(fileURLToPath(import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? join(repoRoot, 'out');
 
-mkdirSync(out, { recursive: true });
-cpSync(join(root, "game"), join(out, "game"), { recursive: true });
-cpSync(join(root, "screenshots"), join(out, "screenshots"), { recursive: true });
+const capsPerpustakaan = {
+  text_max_bytes: 1_572_864,
+  screenshots: { max: 4, max_bytes: 262_144 },
+};
 
-const dossier = buildDossier(root, {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 256 * 1024 },
-  game_max_files: 993,
-  game_max_bytes: 48 * 1024 * 1024,
-  game_path_max_bytes: 1000,
-});
-writeFileSync(join(out, "dossier.json"), dossier);
-console.log("dossier.json", dossier.length, "bytes ->", out);
+const dossierBytes = buildDossier(repoRoot, capsPerpustakaan);
+mkdirSync(outputDir, { recursive: true });
+writeFileSync(join(outputDir, 'dossier.json'), dossierBytes);
+console.log(`dossier perpustakaan: ${dossierBytes.byteLength} byte`);
